@@ -509,11 +509,20 @@ Return ONLY valid JSON. No markdown, no code fences, no prose outside JSON.
   return { systemPrompt, userPrompt };
 }
 async function askWorker(model, workerUrl, systemPrompt, userPrompt) {
-  const r = await fetch(`${workerUrl.replace(/\/$/, '')}/api/analyze`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Embet-Secret': LS.get('embet_worker_secret') || '' },
-    body: JSON.stringify({ provider: model.provider, model: model.model, systemPrompt, userPrompt })
-  });
+  // Safari reports every dropped connection as "Load failed". The elapsed time
+  // tells the causes apart: ~100s is Cloudflare's timeout on a long search run,
+  // a few seconds is the network or the phone going to sleep.
+  const t0 = Date.now();
+  let r;
+  try {
+    r = await fetch(`${workerUrl.replace(/\/$/, '')}/api/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Embet-Secret': LS.get('embet_worker_secret') || '' },
+      body: JSON.stringify({ provider: model.provider, model: model.model, systemPrompt, userPrompt })
+    });
+  } catch (e) {
+    throw new Error(`${e.message || e} after ${Math.round((Date.now() - t0) / 1000)}s`);
+  }
   const d = await r.json().catch(() => ({}));
   if (!r.ok || d.error) throw new Error(d.error || `Worker returned ${r.status}`);
   // Claude (esp. with web search) can come back as a list of content blocks, not a string.
