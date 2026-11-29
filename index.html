@@ -508,9 +508,7 @@ Return ONLY valid JSON. No markdown, no code fences, no prose outside JSON.
 
   return { systemPrompt, userPrompt };
 }
-async function callModel(model, workerUrl, candidates) {
-  if (!workerUrl || !candidates?.length) return null;
-  const { systemPrompt, userPrompt } = buildPrompts(candidates, model.hasSearch);
+async function askWorker(model, workerUrl, systemPrompt, userPrompt) {
   const r = await fetch(`${workerUrl.replace(/\/$/, '')}/api/analyze`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Embet-Secret': LS.get('embet_worker_secret') || '' },
@@ -523,9 +521,34 @@ async function callModel(model, workerUrl, candidates) {
     : Array.isArray(v) ? v.map(b => typeof b === 'string' ? b : (b && b.type !== 'tool_use' && typeof b.text === 'string' ? b.text : '')).join('\n')
     : (v && typeof v.text === 'string' ? v.text : '');
   const raw = (pull(d.text) || pull(d.content) || pull(d.response)).replace(/```json/gi, '').replace(/```/g, '').trim();
-  const match = raw.match(/\{[\s\S]*\}/);
-  if (!match) throw new Error('No JSON. Got: ' + (raw.slice(0,300) || '(empty)') + ' | keys: ' + Object.keys(d).join(','));
-  const result = JSON.parse(match[0]);
+  return { raw, keys: Object.keys(d) };
+}
+function firstJsonObject(raw) {
+  const m = String(raw || '').match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try { return JSON.parse(m[0]); } catch { return null; }
+}
+async function callModel(model, workerUrl, candidates) {
+  if (!workerUrl || !candidates?.length) return null;
+  const { systemPrompt, userPrompt } = buildPrompts(candidates, model.hasSearch);
+  let { raw, keys } = await askWorker(model, workerUrl, systemPrompt, userPrompt);
+  let result = firstJsonObject(raw);
+  let formatRepair = false;
+  // A searching model can spend its whole turn narrating research ("I'll
+  // research these three games now…") and stop before writing the JSON. One
+  // short follow-up call turns the notes it did write into the required
+  // answer. Flagged on the result so the study can separate these later.
+  if (!result && raw) {
+    const research = raw;
+    const schema = systemPrompt.slice(systemPrompt.indexOf('Return ONLY valid JSON'));
+    const repairSystem = `You are Layer 2 of emBET. Your research on the candidates below is already done; your notes are attached. Do not search again. Make the call from the notes and the numbers. If the notes stop before a conclusion, decide from what they show, or decline.\n\n${schema}`;
+    const repairUser = `${userPrompt}\n\nYour research notes:\n${research.slice(0, 8000)}`;
+    ({ raw } = await askWorker(model, workerUrl, repairSystem, repairUser));
+    result = firstJsonObject(raw);
+    formatRepair = true;
+    if (!result) throw new Error('No JSON after repair. Research began: ' + research.slice(0,200) + ' | repair got: ' + (raw.slice(0,200) || '(empty)'));
+  }
+  if (!result) throw new Error('No JSON. Got: ' + (raw.slice(0,300) || '(empty)') + ' | keys: ' + keys.join(','));
   // null is a real answer now. Anything else must be in the pool.
   const chose = result.topPickId ?? null;
   if (chose !== null && !candidates.some(c => c.id === chose))
@@ -542,7 +565,8 @@ async function callModel(model, workerUrl, candidates) {
     reasoning: result.reasoning || (chose === null
       ? 'Declined without giving a reason.'
       : 'Selected this finalist as the strongest blend of math and context.'),
-    risk: result.risk || ''
+    risk: result.risk || '',
+    formatRepair
   };
 }
 function aiConsensus(modelResults) {
